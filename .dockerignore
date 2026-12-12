@@ -1,0 +1,16 @@
+.git/
+.gitignore
+.venv/
+.pytest_cache/
+.vscode/
+__pycache__/
+*.py[cod]
+*.csv.gz
+.env
+data/
+docs/
+etl/
+tests/
+AGENTS.md
+docker-compose.yml
+Dockerfile
