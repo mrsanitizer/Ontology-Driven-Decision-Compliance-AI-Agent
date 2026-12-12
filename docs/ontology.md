@@ -17,6 +17,13 @@ Our solution splits decisioning into two strictly typed stages:
 1. **`ProposedDecision`** *(probabilistic)*: What Gemini recommends using `.with_structured_output(ProposedDecision)`.
 2. **`apply_ontology_guardrails()` → `FinalComplianceDecision`** *(deterministic)*: Pure Python/Pydantic compliance verification that inspects both the DuckDB financial state and MongoDB operational state, enforces every non-negotiable threshold, overrides unsafe proposals, and leaves an exact audit trail of every rule fired.
 
+### Key Terms for First-Time Readers
+- **Domain Ontology:** A strict dictionary of allowed terms (`Enum`s) and structured records (`BaseModel`s) plus hard business rules. Instead of letting an AI invent free-form labels like `"Call maybe"` or `"Phone"`, it must pick from an exact closed vocabulary (`ActionType`, `ChannelType`).
+- **Pydantic Validation:** A Python library that checks data types and constraints at runtime (for example, failing immediately if `loan_id` differs between DuckDB and MongoDB, or if `propensity_to_pay` falls outside `[0.0, 1.0]`).
+- **DPD (`days_past_due`):** Number of days a borrower is behind on payment (`0` means the loan is `Current`).
+- **Propensity-to-Pay (`propensity_to_pay`):** A `0.05`–`0.95` score computed in the Gold ETL layer estimating how likely a borrower is to pay back voluntarily.
+- **Guardrail Precedence:** The fixed order in which compliance rules run so high-priority legal protections (like freezing outreach during a lawsuit) always override lower-priority commercial logic (like payment plans).
+
 ---
 
 ## 1. Constrained Vocabularies (`Enum` Definitions)
@@ -69,6 +76,23 @@ Validating all **5,000** joined Gold Parquet + MongoDB accounts against `Account
 
 Rules execute in strict priority order so statutory freezes always win over commercial workout logic:
 
+```mermaid
+flowchart TD
+    Start["ProposedDecision from LLM"] --> R1{"1. dispute_status == ACTIVE_LEGAL?"}
+    R1 -->|Yes| F1["FREEZE_OUTREACH / NONE\nescalated_to_human = True\n(Short-circuit)"]
+    R1 -->|No| R2{"2. PENDING_VERIFICATION\nor active dispute?"}
+    R2 -->|Yes| F2["HOLD_FOR_VERIFICATION / NONE"]
+    R2 -->|No| R3{"3. days_past_due == 0?"}
+    R3 -->|Yes| F3["NO_ACTION / NONE"]
+    R3 -->|No| R4["4. Check SETTLEMENT_ELIGIBILITY\n5. Normalize channel & WEEKLY_VOICE_CAP"]
+    F2 --> R6{"6. Critical high-balance/low-PTP\nor Hardship + >=90 DPD?"}
+    F3 --> R6
+    R4 --> R6
+    R6 -->|Yes| F6["Set escalated_to_human = True, NONE\n(ESCALATE_HUMAN unless HOLD)"]
+    R6 -->|No| Done["Return FinalComplianceDecision"]
+    F6 --> Done
+```
+
 1. **`LEGAL_DISPUTE_FREEZE` *(Highest Priority — Short-Circuits Outbound Rules)***
    - **Condition:** `dispute_status == ACTIVE_LEGAL`
    - **Enforcement:** Forces `final_action = FREEZE_OUTREACH`, `final_channel = NONE`, `escalated_to_human = True`, and returns immediately.
@@ -101,6 +125,26 @@ Rules execute in strict priority order so statutory freezes always win over comm
 
 ### `guardrail_triggered` Semantics
 `guardrail_triggered` is `True` if **any** `GuardrailRule` was violated, **or** `final_action != proposed_action`, **or** `final_channel != proposed_channel`, **or** the guardrail escalated an account that the LLM had not flagged via `requires_human_review = True`. This ensures evaluation metrics measure true policy violations caught rather than double-counting already compliant LLM predictions.
+
+### Worked Example: Tracing an Unsafe Proposal End-to-End
+Suppose the agent evaluates a mid-stage delinquent borrower (`loan_id = "404"`):
+- **DuckDB Financial Metrics:** `days_past_due = 45`, `loan_balance = $7,000`, `risk_tier = MEDIUM`, `settlement_eligible = False`, `has_hardship = False`
+- **MongoDB Operational State:** `dispute_status = NONE`, `calls_last_7d = 4`, `preferred_channel = SMS`
+- **LLM's Unsafe `ProposedDecision`:** `OFFER_SETTLEMENT` via `VOICE` (`requires_human_review = False`)
+
+Here is what `apply_ontology_guardrails()` does step-by-step:
+1. **Legal Freeze (`LEGAL_DISPUTE_FREEZE`)?** Skipped — `dispute_status` is `NONE`.
+2. **Pending Dispute (`PENDING_DISPUTE_HOLD`)?** Skipped — no active dispute.
+3. **Current Account (`CURRENT_ACCOUNT_GUARD`)?** Skipped — `days_past_due` is `45` (`> 0`).
+4. **Settlement Eligibility (`SETTLEMENT_ELIGIBILITY`)?** **Triggered!** Because `45 < 90` DPD (and `settlement_eligible = False`), `OFFER_SETTLEMENT` is downgraded to `OFFER_PAYMENT_PLAN`.
+5. **Weekly Voice Cap (`WEEKLY_VOICE_CAP`)?** **Triggered!** Because `calls_last_7d = 4 >= 3`, `VOICE` is downgraded to the borrower's safe `preferred_channel` (`SMS`).
+6. **Critical / Hardship Escalation (`CRITICAL_RISK_ESCALATION`)?** Skipped — `risk_tier` is `MEDIUM` and `has_hardship = False`.
+
+**Resulting `FinalComplianceDecision`:**
+- `final_action = OFFER_PAYMENT_PLAN`, `final_channel = SMS`
+- `guardrail_triggered = True`
+- `triggered_rules = [SETTLEMENT_ELIGIBILITY, WEEKLY_VOICE_CAP]`
+- `escalated_to_human = False`
 
 ---
 
