@@ -14,5 +14,32 @@ services:
       retries: 5
       start_period: 15s
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: compliance-agent-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: collections_compliance
+    volumes:
+      - ./data/gold:/app/data/gold:ro
+      - ./data/rag_cache:/app/data/rag_cache
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
 volumes:
   mongodb_data:
